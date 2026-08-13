@@ -11,8 +11,17 @@
     "noEmit": true,
     "allowJs": true,
     // onnxruntime-web's package.json "exports" hides its own types.d.ts from
-    // Bundler-mode resolution; point at it directly.
-    "paths": { "onnxruntime-web": ["./node_modules/onnxruntime-web/types.d.ts"] }
+    // Bundler-mode resolution; point at it directly. Both locations are listed
+    // because the repository root is an npm workspace: a root `npm ci` hoists
+    // the package to ../node_modules, a standalone `npm install` in this
+    // directory leaves it in ./node_modules. tsc tries each in order and takes
+    // the first that exists, so this is correct under either install.
+    "paths": {
+      "onnxruntime-web": [
+        "../node_modules/onnxruntime-web/types.d.ts",
+        "./node_modules/onnxruntime-web/types.d.ts"
+      ]
+    }
   },
   // Only the plugin's own sources are listed. tsc follows imports from here, so
   // the engine's core/ and browser/ modules are still fully checked — while its

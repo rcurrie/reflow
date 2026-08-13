@@ -13,7 +13,39 @@
 // installs from the directory. pdf.js's parsing worker is inlined the same way,
 // so no executable code is fetched over the network. See plugin/assets.ts.
 import esbuild from "esbuild";
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const require_ = createRequire(import.meta.url);
+
+/**
+ * Where a dependency actually lives on disk.
+ *
+ * Two files are read out of `node_modules` rather than imported — the pdf.js
+ * parsing worker and onnxruntime's emscripten glue — and they used to be named
+ * by a literal `node_modules/<pkg>/…` path relative to this directory. That is
+ * only correct for a standalone `npm install` inside plugin/: the repository
+ * root is an npm workspace, so a root `npm ci` hoists both packages one level
+ * up and the literal path finds nothing.
+ *
+ * Resolution has to go the long way round because both packages seal their
+ * `exports` — neither the file we want nor even their own package.json is
+ * reachable by specifier. So resolve the main entry, which always is, and walk
+ * up until we find the directory that declares the package. Matching on `name`
+ * rather than stopping at the first package.json matters: `dist/` folders
+ * sometimes carry one of their own.
+ */
+function packageDir(name) {
+  let dir = path.dirname(require_.resolve(name));
+  for (;;) {
+    const manifest = path.join(dir, "package.json");
+    if (existsSync(manifest) && JSON.parse(readFileSync(manifest, "utf8")).name === name) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) throw new Error(`[build] could not locate the package root for ${name}`);
+    dir = parent;
+  }
+}
 
 const watch = process.argv.includes("--watch");
 // Dev builds keep the debug shim (plugin/probe.ts) and its standalone
@@ -45,7 +77,10 @@ const dev = watch || process.argv.includes("--dev");
 // the strength of text it never executes. Encoding the string to hide it would
 // be obfuscation, which the developer policies forbid outright — and would be
 // the wrong instinct anyway. Not shipping it is the honest fix.
-const ORT_GLUE = "node_modules/@huggingface/transformers/dist/ort-wasm-simd-threaded.jsep.mjs";
+const ORT_GLUE = path.join(
+  packageDir("@huggingface/transformers"),
+  "dist/ort-wasm-simd-threaded.jsep.mjs",
+);
 const GLUE_EPILOGUE =
   "if (isNode) isPthread = (await import('worker_threads')).workerData === 'em-pthread';";
 
@@ -151,7 +186,11 @@ const stubProbeInRelease = {
   },
 };
 
-const PDFJS_WORKER = "node_modules/pdfjs-dist/build/pdf.worker.min.mjs";
+// Resolved by specifier rather than via packageDir(): pdfjs-dist does export
+// this subpath, so node's own resolution finds it — and finds the copy *this
+// bundle* would import, which is the whole point. A worker from a different
+// pdf.js than the one bundled fails at runtime.
+const PDFJS_WORKER = require_.resolve("pdfjs-dist/build/pdf.worker.min.mjs");
 
 // Obsidian's renderer has Node integration, so transformers.js sees
 // process.release.name === "node" and picks its cpu-only onnxruntime-node

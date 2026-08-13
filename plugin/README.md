@@ -43,16 +43,29 @@ Nothing else talks to the network: no telemetry, no accounts, no update check.
 ## Build & install
 
 ```bash
-cd plugin
-npm install                 # once
-npm run deploy              # dev build → dist/, then install into a vault
+npm install                 # once, from the repo root
+npm run deploy              # dev build → plugin/dist/, then install into a vault
 ```
 
-Every script below also runs from the **repo root** — the root `package.json`
-holds nothing but `npm --prefix` shortcuts to this package (and to `engine-js`
-for `test`). It exists because `npm run deploy` one directory up from here is a
-`Could not read package.json` error rather than a build, which is a silly way to
-learn where you are standing.
+Install from the **repo root**, not from here: this package is an npm
+[workspace](../package.json), so the lockfile lives at the root and that is the
+only place `npm ci` will work. `node_modules/` ends up there too, hoisted — which
+is why the build resolves pdf.js's worker and onnxruntime's glue by specifier
+rather than by a literal `node_modules/…` path.
+
+That arrangement is not just tidiness. The community directory's build
+verification takes a fresh checkout, looks for a lockfile **at the repository
+root**, installs, builds, and checks the result against the released `main.js`.
+With the lockfile one directory down it could not run at all, and every
+dependency stayed unresolved — which is also why the automated review reported
+roughly 1,750 "unsafe member access on an error typed value" warnings against
+about 380 real ones.
+
+Every script below also runs from this directory. The root `package.json` holds
+the workspace declaration and `npm --prefix` shortcuts to this package (and to
+`engine-js` for `test`), so `npm run deploy` one directory up from here is a
+build rather than a `Could not read package.json`, which is a silly way to learn
+where you are standing.
 
 - `npm run build` — release bundle → `dist/{main.js,manifest.json,styles.css}`,
   which is **exactly** the file set Obsidian's community installer downloads.

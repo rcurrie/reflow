@@ -1,7 +1,13 @@
 {
   "name": "reflow",
   "private": true,
-  "description": "Repo-root shortcuts. The real packages are plugin/ and engine-js/; every script here just runs one of theirs in place, so `npm run deploy` works from wherever you happen to be standing.",
+  "description": "Repo root. Declares plugin/ as an npm workspace so `npm ci && npm run build` here reproduces the released main.js from a clean checkout — which is what the community directory's build verification does, and what it could not do while the only lockfiles lived in subdirectories. The scripts are shortcuts into plugin/ and engine-js/, so `npm run deploy` works from wherever you happen to be standing.",
+  "//workspaces": [
+    "plugin only, not engine-js. The plugin imports the engine by relative *source* path (../engine-js/src/…) and esbuild bundles those files directly, so the engine is never installed as a package and its dependencies are not the plugin's. Listing it here would actively hurt: it pins pdfjs-dist ^5 against the plugin's ^4, and npm would hoist one of them to the root, leaving which pdf.js the build reads its parsing worker from a matter of install order. engine-js keeps its own package-lock.json and is installed on its own for `npm test`."
+  ],
+  "workspaces": [
+    "plugin"
+  ],
   "scripts": {
     "build": "npm --prefix plugin run build",
     "build:dev": "npm --prefix plugin run build:dev",

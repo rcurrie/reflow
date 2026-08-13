@@ -1,6 +1,11 @@
 # scratch outputs
 out/
 
+# js — plugin/ is an npm workspace, so the install hoists here. The lockfile
+# next to it is *not* ignored: it is what makes the community directory's build
+# verification able to reproduce the released main.js.
+node_modules/
+
 # python
 .venv/
 __pycache__/
