@@ -17,7 +17,6 @@
 
 import {
   App,
-  FileSystemAdapter,
   Menu,
   Modal,
   Notice,
@@ -25,6 +24,7 @@ import {
   Plugin,
   PluginSettingTab,
   Setting,
+  requestUrl,
   TAbstractFile,
   TFile,
   TFolder,
@@ -116,6 +116,16 @@ interface Settings {
    */
   exportEpub: boolean;
   /**
+   * Download images a note links by http(s) when exporting to EPUB.
+   *
+   * On by default, because without it a note clipped from the web exports with
+   * every picture missing — and because Obsidian has already fetched those exact
+   * URLs every time it rendered the note, so this discloses nothing new. It is a
+   * setting at all because this plugin otherwise touches the network only for
+   * model weights, and that promise should be one the reader can keep.
+   */
+  downloadRemoteImages: boolean;
+  /**
    * Name the package after the *title read from the PDF* rather than the PDF's
    * filename, and move the PDF inside it.
    *
@@ -148,6 +158,7 @@ const DEFAULT_SETTINGS: Settings = {
   useWorker: true,
   device: "auto",
   exportEpub: false,
+  downloadRemoteImages: true,
   folderByTitle: true,
 };
 
@@ -210,7 +221,9 @@ class ConversionState {
     this.pageCount = pageCount;
   }
 
-  pageDone(page: number, pageCount: number, ms: number): void {
+  // `_page` is unused but kept: callers pass (page, pageCount, ms) positionally
+  // and the number is what makes the call site readable at a glance.
+  pageDone(_page: number, pageCount: number, ms: number): void {
     this.pageMs.push(ms);
     this.pageCount = pageCount;
     this.pageStartedAt = null;
@@ -293,6 +306,9 @@ class ConversionState {
  */
 /** Where Amazon distributes the app. */
 const SEND_TO_KINDLE_URL = "https://www.amazon.com/sendtokindle";
+
+/** Named in the User-Agent when fetching a linked image, so a host can see who called. */
+const PLUGIN_HOME = "https://github.com/ampdat/reflow";
 
 /**
  * Reach a Node builtin from the renderer.
@@ -1026,7 +1042,7 @@ export default class ReflowPlugin extends Plugin {
     new Notice(
       `Opened in Send to Kindle — it uploads to Amazon when you confirm there.` +
         ReflowPlugin.unrenderedNote(result),
-      result.formulasAsText ? 10000 : 8000,
+      ReflowPlugin.unrenderedNote(result) ? 10000 : 8000,
     );
     return {
       ok: true,
@@ -1172,10 +1188,10 @@ export default class ReflowPlugin extends Plugin {
    * in what they actually contain.
    */
   private async buildEpubForNote(file: TFile): Promise<EpubResult> {
-    const folder = file.parent?.path ?? "";
+    const prefix = ReflowPlugin.folderPrefix(file);
 
     let formulas: FormulaSidecar[] | undefined;
-    const metaFile = this.app.vault.getAbstractFileByPath(`${folder}/meta.json`);
+    const metaFile = this.app.vault.getAbstractFileByPath(`${prefix}meta.json`);
     if (metaFile instanceof TFile) {
       try {
         const meta = JSON.parse(await this.app.vault.cachedRead(metaFile)) as {
@@ -1192,25 +1208,95 @@ export default class ReflowPlugin extends Plugin {
       titleFallback: file.basename,
       formulas,
       readAsset: async (rel) => {
-        const asset = this.app.vault.getAbstractFileByPath(normalizePath(`${folder}/${rel}`));
+        const asset = this.app.vault.getAbstractFileByPath(normalizePath(`${prefix}${rel}`));
         if (!(asset instanceof TFile)) return null;
         return new Uint8Array(await this.app.vault.readBinary(asset));
       },
+      fetchRemote: this.settings.downloadRemoteImages
+        ? (url) => this.fetchRemoteImage(url)
+        : undefined,
     });
     for (const w of result.warnings) console.warn("[reflow]", w);
     return result;
   }
 
+  /**
+   * Fetch one linked image for the export.
+   *
+   * `requestUrl` rather than `fetch`: it is Obsidian's own client, so it is not
+   * subject to the renderer's CORS rules — and image hosts routinely refuse
+   * cross-origin reads that a browser would block but a reader still wants.
+   *
+   * Never throws. A picture that will not download is a missing picture, which
+   * the book already knows how to say; it is not a reason to fail the export.
+   */
+  private async fetchRemoteImage(url: string): Promise<Uint8Array | null> {
+    const MAX_BYTES = 20 * 1024 * 1024;
+    try {
+      const res = await requestUrl({
+        url,
+        method: "GET",
+        throw: false,
+        // `requestUrl` sends no User-Agent, and a good number of image hosts
+        // reject that outright — Wikimedia answers 400, which is how this was
+        // found. Identify honestly rather than impersonating a browser.
+        headers: {
+          "User-Agent": `Reflow/${this.manifest.version} (Obsidian plugin; +${PLUGIN_HOME})`,
+          Accept: "image/*,*/*;q=0.8",
+        },
+      });
+      if (res.status < 200 || res.status >= 300) {
+        console.warn(`[reflow] ${res.status} fetching ${url}`);
+        return null;
+      }
+      const bytes = new Uint8Array(res.arrayBuffer);
+      if (!bytes.length || bytes.length > MAX_BYTES) {
+        console.warn(`[reflow] skipping ${url} (${bytes.length} bytes)`);
+        return null;
+      }
+      return bytes;
+    } catch (err) {
+      console.warn(`[reflow] could not fetch ${url}`, err);
+      return null;
+    }
+  }
+
+  /**
+   * Folder prefix for a note's siblings, ready to concatenate.
+   *
+   * `TFile.parent.path` is "/" for a note at the vault root, so the obvious
+   * `${folder}/${name}` yields "//name" there — which Obsidian will happily
+   * create once and then refuse to write again ("File already exists"), and
+   * which resolves no assets at all.
+   */
+  private static folderPrefix(file: TFile): string {
+    const path = file.parent?.path ?? "";
+    return path === "" || path === "/" ? "" : `${path}/`;
+  }
+
   /** The one thing worth interrupting for: equations that came out as source. */
   private static unrenderedNote(result: EpubResult): string {
-    return result.formulasAsText
-      ? ` — ${result.formulasAsText} equation(s) exported as LaTeX source; re-convert the PDF for equation images`
-      : "";
+    const parts: string[] = [];
+    if (result.formulasAsText) {
+      parts.push(
+        `${result.formulasAsText} equation(s) exported as LaTeX source; ` +
+          "re-convert the PDF for equation images",
+      );
+    }
+    // Loud, because this one means the package is incomplete rather than the
+    // export being limited — and because it stayed in the console the last time
+    // it happened, so the first anyone knew was a book full of blank figures.
+    const missing = result.warnings.filter((w) => w.startsWith("missing image:")).length;
+    if (missing) {
+      parts.push(
+        `${missing} image(s) could not be found next to the note, so they are not in the book`,
+      );
+    }
+    return parts.length ? ` — ${parts.join("; ")}` : "";
   }
 
   async exportEpub(file: TFile): Promise<Record<string, unknown>> {
-    const folder = file.parent?.path ?? "";
-    const epubPath = `${folder}/${file.basename}.epub`;
+    const epubPath = `${ReflowPlugin.folderPrefix(file)}${file.basename}.epub`;
 
     const result = await this.buildEpubForNote(file);
     const bytes = result.bytes;
@@ -1220,7 +1306,7 @@ export default class ReflowPlugin extends Plugin {
     );
 
     const note = ReflowPlugin.unrenderedNote(result);
-    new Notice(`Exported → ${epubPath}${note}`, result.formulasAsText ? 10000 : 5000);
+    new Notice(`Exported → ${epubPath}${note}`, note ? 10000 : 5000);
 
     return {
       ok: true,
@@ -1451,6 +1537,21 @@ class ReflowSettingTab extends PluginSettingTab {
       .addToggle((t) =>
         t.setValue(this.plugin.settings.useWorker).onChange(async (v) => {
           this.plugin.settings.useWorker = v;
+          await this.plugin.saveSettings();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Download linked images for EPUB")
+      .setDesc(
+        "Notes clipped from the web link their images instead of storing them. " +
+          "E-readers are offline, so those images have to be downloaded at export " +
+          "time or they will be missing from the book. Turn off to keep exporting " +
+          "strictly offline.",
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.downloadRemoteImages).onChange(async (v) => {
+          this.plugin.settings.downloadRemoteImages = v;
           await this.plugin.saveSettings();
         }),
       );

@@ -33,6 +33,17 @@ export interface EpubInput {
   readAsset: (relPath: string) => Promise<Uint8Array | null>;
   /** Formula crops, when the package has them. Absent = fall back to LaTeX text. */
   formulas?: FormulaSidecar[];
+  /**
+   * Fetch an image the note links by http(s), for notes clipped from the web
+   * where the pictures were never downloaded into the vault.
+   *
+   * Optional, and the only thing in this module that can touch the network — so
+   * the decision to make requests at all stays with the caller, who is also the
+   * one who can honour a setting and put a timeout on it. Omitted or resolving
+   * null means the image is reported missing rather than linked, because EPUB
+   * forbids remote resources and an offline reader shows a broken placeholder.
+   */
+  fetchRemote?: (url: string) => Promise<Uint8Array | null>;
 }
 
 export interface EpubResult {
@@ -191,6 +202,7 @@ const escapeXml = (s: string): string =>
  */
 const H0 = "\u0000";
 const H1 = "\u0001";
+const H2 = "\u0002";
 
 interface Frontmatter {
   meta: Record<string, string | string[]>;
@@ -515,6 +527,8 @@ p.callout-title { font-weight: bold; }
 aside.math-unrendered { font-size: 0.9em; }
 aside.math-unrendered p.callout-title { font-weight: normal; font-style: italic; }
 aside.math-unrendered code.tex { font-size: 1em; }
+aside.missing-image { font-size: 0.9em; }
+aside.missing-image p.callout-title { font-weight: normal; font-style: italic; }
 `;
 
 interface Chapter {
@@ -575,9 +589,44 @@ function stableUuid(seed: string): string {
 const sameTex = (a: string, b: string): boolean => a.replace(/\s+/g, "") === b.replace(/\s+/g, "");
 
 interface Asset {
+  /** Path *inside* the EPUB. Never a URL — see `remoteUrl`. */
   href: string;
   id: string;
   type: string;
+  /** Set when the note referenced this image by http(s) rather than by path. */
+  remoteUrl?: string;
+}
+
+const REMOTE_RE = /^https?:\/\//i;
+
+/**
+ * Identify an image from its leading bytes.
+ *
+ * A URL's extension is a guess — plenty of image endpoints have no extension at
+ * all, or a `.php`. The magic number is what the file actually is, and getting
+ * the media type wrong is an epubcheck error rather than a cosmetic problem.
+ */
+function sniffImage(bytes: Uint8Array): { ext: string; type: string } | null {
+  const b = bytes;
+  if (b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+    return { ext: ".png", type: "image/png" };
+  }
+  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+    return { ext: ".jpg", type: "image/jpeg" };
+  }
+  if (b.length > 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) {
+    return { ext: ".gif", type: "image/gif" };
+  }
+  if (
+    b.length > 12 &&
+    b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50
+  ) {
+    return { ext: ".webp", type: "image/webp" };
+  }
+  // SVG is text; look for a root element near the start.
+  const head = new TextDecoder().decode(b.subarray(0, 200)).toLowerCase();
+  if (head.includes("<svg")) return { ext: ".svg", type: "image/svg+xml" };
+  return null;
 }
 
 export async function buildEpub(input: EpubInput): Promise<EpubResult> {
@@ -592,20 +641,61 @@ export async function buildEpub(input: EpubInput): Promise<EpubResult> {
 
   const seen = new Map<string, { tex: string; display: boolean; ordinal: number; index: number }>();
   let displayOrdinal = 0;
-  const useAsset = (relPath: string, idPrefix: string): string => {
-    const href = relPath;
-    if (!wanted.has(href)) {
-      wanted.set(href, relPath);
-      assets.push({ href, id: `${idPrefix}-${relPath.replace(/\W/g, "-")}`, type: mediaType(relPath) });
-    }
-    return href;
+  const useAsset = (relPath: string, idPrefix: string): Asset => {
+    const existing = assets.find((a) => a.href === relPath);
+    if (existing) return existing;
+    wanted.set(relPath, relPath);
+    const asset: Asset = {
+      href: relPath,
+      id: `${idPrefix}-${relPath.replace(/\W/g, "-")}`,
+      type: mediaType(relPath),
+    };
+    assets.push(asset);
+    return asset;
   };
+
+  /**
+   * An image the note points at by URL — the normal shape for a page clipped
+   * from the web, where nothing was ever downloaded into the vault.
+   *
+   * The URL cannot simply be left in the markup: EPUB forbids remote resources
+   * in reflowable content, and a reader with no network (which is to say, a
+   * Kindle) draws a broken-image placeholder. So the bytes have to come into the
+   * book under a local name, or the image has to be declared missing.
+   */
+  const remotes = new Map<string, Asset>();
+  const useRemote = (url: string): Asset => {
+    const existing = remotes.get(url);
+    if (existing) return existing;
+    // The real extension and media type are settled by sniffing the bytes once
+    // they arrive; this is only a starting guess so the href reads sensibly.
+    const guess = /\.(png|jpe?g|gif|webp|svg)(?:[?#]|$)/i.exec(url);
+    const ext = guess ? `.${guess[1]!.toLowerCase().replace("jpeg", "jpg")}` : ".img";
+    const n = remotes.size + 1;
+    const asset: Asset = {
+      href: `images/remote-${n}${ext}`,
+      id: `img-remote-${n}`,
+      type: mediaType(`x${ext}`),
+      remoteUrl: url,
+    };
+    remotes.set(url, asset);
+    assets.push(asset);
+    return asset;
+  };
+
+  // Images are emitted as placeholders, not as finished `<img>` tags, because
+  // whether the file exists is not known until the assets are read further down.
+  // Writing the tag now and dropping the asset later produced a book that passed
+  // every check we ran and showed a broken-image placeholder for *every* figure
+  // on the device — epubcheck calls that RSC-007, and we never ran it on a book
+  // that had a missing asset. Nothing may reference a file we did not ship.
+  const imageRefs: Array<{ asset: Asset; alt: string }> = [];
 
   const ctx: RenderCtx = {
     image(src, alt) {
-      const href = useAsset(src.replace(/^\.\//, ""), "img");
-      stats.images++;
-      return `<img src="${escapeXml(href)}" alt="${escapeXml(alt)}"/>`;
+      const asset = REMOTE_RE.test(src) ? useRemote(src) : useAsset(src.replace(/^\.\//, ""), "img");
+      imageRefs.push({ asset, alt });
+      return `${H2}${imageRefs.length - 1}${H2}`;
     },
     math(tex, display) {
       const ordinal = display ? ++displayOrdinal : 0;
@@ -643,7 +733,7 @@ export async function buildEpub(input: EpubInput): Promise<EpubResult> {
         stats.formulasAsCrop++;
         html =
           `<div class="math-display">` +
-          `<img src="${useAsset(cropPath, "math")}" alt="${escapeXml(entry.tex.trim())}"/></div>`;
+          `<img src="${useAsset(cropPath, "math").href}" alt="${escapeXml(entry.tex.trim())}"/></div>`;
       } else {
         // No crop, or the note has been edited since the crop was made. Say so
         // plainly and still show the source: a reader who meets bare LaTeX in
@@ -665,8 +755,30 @@ export async function buildEpub(input: EpubInput): Promise<EpubResult> {
     );
   }
 
+  /**
+   * Resolve the deferred maths and image placeholders.
+   *
+   * An image whose file did not ship becomes a short note rather than an `<img>`
+   * pointing at nothing. Silently deleting it would leave the reader wondering
+   * why the text refers to a figure that is not there; a dangling `<img>` shows
+   * a broken-image placeholder on the device and makes the book invalid.
+   */
   const patch = (html: string): string =>
-    html.replace(new RegExp(`${H1}(\\d+)${H1}`, "g"), (_m, i: string) => rendered.get(Number(i)) ?? "");
+    html
+      .replace(new RegExp(`${H1}(\\d+)${H1}`, "g"), (_m, i: string) => rendered.get(Number(i)) ?? "")
+      .replace(new RegExp(`${H2}(\\d+)${H2}`, "g"), (_m, i: string) => {
+        const ref = imageRefs[Number(i)];
+        if (!ref) return "";
+        if (shipped.has(ref.asset)) {
+          return `<img src="${escapeXml(ref.asset.href)}" alt="${escapeXml(ref.alt)}"/>`;
+        }
+        return (
+          '<aside class="callout callout-warning missing-image">' +
+          '<p class="callout-title">Image not available</p></aside>'
+        );
+      })
+      // A figure whose only child was a missing image leaves an empty wrapper.
+      .replace(/<figure>\s*<\/figure>/g, "");
 
   // ---- assemble
   const zip = new Zip();
@@ -679,21 +791,52 @@ export async function buildEpub(input: EpubInput): Promise<EpubResult> {
       "</container>\n",
   );
 
-  for (const ch of chapters) {
-    await zip.add(`OEBPS/${ch.href}`, wrapXhtml(ch.title ?? title, patch(ch.html)));
-  }
-  await zip.add("OEBPS/style.css", STYLESHEET);
-
+  // Assets are resolved *before* the chapters are written, because what the
+  // markup may say depends on what actually shipped.
   const present: Asset[] = [];
+  const shipped = new Set<Asset>();
+  let remoteFetched = 0;
+  let remoteSkipped = 0;
   for (const a of assets) {
-    const bytes = await input.readAsset(wanted.get(a.href)!);
+    let bytes: Uint8Array | null = null;
+    if (a.remoteUrl) {
+      // No fetcher supplied means the caller has switched remote images off, or
+      // is somewhere it cannot make requests. Either way: declare it missing
+      // rather than leave a reference nothing can resolve.
+      bytes = input.fetchRemote ? await input.fetchRemote(a.remoteUrl) : null;
+      if (bytes) {
+        const sniffed = sniffImage(bytes);
+        if (sniffed) {
+          a.href = a.href.replace(/\.[^.]*$/, sniffed.ext);
+          a.type = sniffed.type;
+        }
+        remoteFetched++;
+      } else {
+        remoteSkipped++;
+      }
+    } else {
+      bytes = await input.readAsset(wanted.get(a.href)!);
+    }
+
     if (!bytes) {
-      warnings.push(`missing image: ${a.href}`);
+      warnings.push(`missing image: ${a.remoteUrl ?? a.href}`);
       continue;
     }
     await zip.add(`OEBPS/${a.href}`, bytes);
     present.push(a);
+    shipped.add(a);
   }
+  if (remoteSkipped) {
+    warnings.push(
+      `${remoteSkipped} image(s) are linked by URL and were not downloaded, so they are ` +
+        `not in the book. Notes clipped from the web link images rather than storing them.`,
+    );
+  }
+
+  for (const ch of chapters) {
+    await zip.add(`OEBPS/${ch.href}`, wrapXhtml(ch.title ?? title, patch(ch.html)));
+  }
+  await zip.add("OEBPS/style.css", STYLESHEET);
 
   const authors = ([] as string[]).concat((meta.author as string[]) ?? []).filter((a) => a.trim());
   const uid = `urn:uuid:${stableUuid(title + String(meta.source ?? ""))}`;
