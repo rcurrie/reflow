@@ -15,8 +15,12 @@ const EQ_NUMBER_RE = /&\s*&\s*\(\s*(\d+)\s*\)\s*$/;
 
 /** Count occurrences of a global regex without allocating the match array twice. */
 function count(re: RegExp, s: string): number {
+  // Drained by hand rather than with `for…of`: the matches themselves are never
+  // wanted, only how many there are, and a loop variable nothing reads is a
+  // lint warning in every config that doesn't special-case the name.
+  const matches = s.matchAll(re);
   let n = 0;
-  for (const _ of s.matchAll(re)) n++;
+  while (!matches.next().done) n++;
   return n;
 }
 

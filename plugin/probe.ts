@@ -252,15 +252,13 @@ export async function benchPages(
   const tPdf = performance.now();
   say(`pdf loaded (${pdf.pageCount} pp) in ${((tPdf - t0) / 1000).toFixed(1)}s`);
 
-  /** Heartbeat: every 16th decode step, so a stall is visible within seconds. */
-  let lastStep = { tokens: 0, ms: 0 };
   const vlm = await createBrowserVlm(deps.transformers, {
     device,
     dtype,
     maxNewTokens,
     perPageTimeoutMs: 3_600_000, // token-capped run; keep the clock guard out of it
+    // Heartbeat: every 16th decode step, so a stall is visible within seconds.
     onStep: (tokens, ms) => {
-      lastStep = { tokens, ms };
       if (tokens === 1 || tokens % 16 === 0) say(`  step ${tokens} @ ${(ms / 1000).toFixed(1)}s`);
     },
   });

@@ -318,7 +318,8 @@ export function parseDocTags(src: string, figureStart = 0, formulaStart = 0): Pa
         const caption = peekFollowingCaption(c);
         const id = `figure-${figN}`;
         figures.push({ id, index: figN, bbox, caption });
-        const alt = caption ? caption.replace(/[\[\]]/g, "") : id;
+        // `[` needs no escape inside a character class; `]` does.
+        const alt = caption ? caption.replace(/[[\]]/g, "") : id;
         blocks.push(`![${alt}](images/${id}.png)`);
         if (caption) blocks.push(`*${caption}*`);
         break;
