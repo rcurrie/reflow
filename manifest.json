@@ -1,7 +1,7 @@
 {
   "id": "reflow",
   "name": "Reflow",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "minAppVersion": "1.5.0",
   "description": "Convert a PDF into clean, readable Markdown, and export it to EPUB for e-readers, entirely on your device. Figures, tables, and math survive. No API key, no upload, no page limit.",
   "author": "Ampdat",
