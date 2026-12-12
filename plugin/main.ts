@@ -308,7 +308,7 @@ class ConversionState {
 const SEND_TO_KINDLE_URL = "https://www.amazon.com/sendtokindle";
 
 /** Named in the User-Agent when fetching a linked image, so a host can see who called. */
-const PLUGIN_HOME = "https://github.com/ampdat/reflow";
+const PLUGIN_HOME = "https://github.com/rcurrie/reflow";
 
 /**
  * Reach a Node builtin from the renderer.
